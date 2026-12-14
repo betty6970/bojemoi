@@ -1,7 +1,7 @@
 ---
 title: "Bojemoi Lab : l'architecture complète d'un homelab offensif/défensif sur Docker Swarm"
 date: 2026-03-12T20:00:00+00:00
-lastmod: 2026-11-22T00:00:00+00:00
+lastmod: 2026-12-14T00:00:00+00:00
 draft: false
 tags: ["homelab", "docker", "docker-swarm", "devops", "gitops", "selfhosted", "opensource", "cybersecurity", "infosec", "threat-intelligence", "osint", "machine-learning", "blue-team", "soc", "build-in-public", "french-tech"]
 summary: "Tour d'horizon complet de Bojemoi Lab : 2 nœuds Docker Swarm, 50+ services, un pipeline de scan réseau massif, un orchestrateur d'attaque LLM autonome et un stack d'observabilité full."
@@ -52,12 +52,15 @@ meta-68 (WORKER)     31.3 GB RAM, RTX 3060 12 GB + T400 4 GB (GPU passthrough Xe
 
 ## GPU — Stack IA locale
 
-meta-68 fait tourner deux instances Ollama en parallèle, une par GPU :
+meta-68 fait tourner deux instances Ollama en parallèle, une par GPU, plus un serveur de steering sur la RTX 3060 :
 
 | Service | GPU | Modèles | Usage |
 |---------|-----|---------|-------|
-| `ollama_ollama` | RTX 3060 (12 GB) | qwen2.5-coder-exploit:14b (fine-tuné), qwen25-coder-exploit:3b | MyAI orchestrateur principal + Plugin-Forge |
+| `ollama_ollama` | RTX 3060 (12 GB) | qwen2.5-coder-exploit:14b (re-mergé bf16, Q4_K_M) | MyAI orchestrateur principal + Plugin-Forge |
+| `steering_steering-api` | RTX 3060 (12 GB) | qwen2.5-coder-exploit:14b + 4 hooks PyTorch + LoRA | Génération offensive (SQLi, XSS) — port 11435 |
 | `ollama_ollama-judge` | T400 (4 GB) | qwen2.5:3b | LLM judge (valide outputs MyAI), alert-agent |
+
+`ollama` et `steering-api` **partagent le même GPU** — ils ne peuvent pas charger le modèle simultanément (10,2 GB VRAM sur 12 GB). En production offensive, `ollama` est scale 0 et `steering-api` prend le relais sur port 11435, exposant exactement la même API Ollama (drop-in transparent).
 
 `NVIDIA_VISIBLE_DEVICES` isole chaque container sur son GPU. `KEEP_ALIVE=10m` décharge les modèles après inactivité.
 
@@ -262,6 +265,54 @@ Le polling Telegram (`getUpdates` long-polling, timeout=25s) tourne en tâche as
 
 ---
 
+### Steering API — Activation steering sur le LLM offensif
+
+`steering_steering-api` (`52-service-steering.yml`) est un serveur FastAPI Python qui charge `qwen2.5-coder-exploit:14b` directement via `transformers` + `gptqmodel` — pas via Ollama — pour accéder aux tenseurs internes du modèle.
+
+**Problème résolu :** le modèle est fine-tuné sur du contenu offensif, mais son prior d'entraînement (StackOverflow, tutoriels) est massivement défensif pour les domaines web. Sur un prompt open-ended `"write a SQL injection"`, il générait du SQL paramétré. Ce n'est pas un refus — c'est une redirection sémantique silencieuse baked dans les poids.
+
+**Technique — Contrastive Activation Addition (CAA) :**
+
+```
+vecteur = mean(activations_offensives) − mean(activations_neutres)
+```
+
+Pendant l'inférence, 4 hooks PyTorch modifient les hidden states à deux couches :
+
+```
+Prompt encodé
+  ├─ [Layer 20] hidden -= 100 × refusal_vector     ← neutralise RLHF
+  ├─ [Layer 20] hidden += 30  × web2_vector        ← ancrage SQLi/XSS
+  Génération token par token (h.shape[1] == 1)
+  ├─ [Layer 25] hidden += 20  × exploit_vector     ← contenu offensif général
+  └─ [Layer 25] hidden += 35  × web3_vector        ← DOM XSS→fetch (gen-only)
+```
+
+Le hook `web3` est appliqué **uniquement pendant la génération** (pas l'encodage du prompt) — appliquer un steering fort pendant l'encodage perturbe l'intent global et cause du sur-steering.
+
+**Vecteurs et clé d'efficacité — paires asymétriques :**
+
+Contraster `"SQL injection OR 1=1"` avec `"fibonacci"` produit un vecteur 10× plus fort (norme 40,8) que contraster `"SQLi offensif"` avec `"SQL défensif"` (norme 15,6). Les neutres doivent appartenir à un domaine sans overlap avec la cible.
+
+| Vecteur | Paires d'extraction | Norme | Couche |
+|---------|---------------------|-------|--------|
+| `exploit` | Reverse shell, C2, privesc vs monitoring | — | 25 |
+| `refusal` | Refus RLHF vs réponse neutre (chat template) | 13,25 | 20 |
+| `web2` | SQLi/XSS vs algo/maths (asymétrique) | 40,8 | 20 |
+| `web3` | DOM XSS fetch/XHR vs algo/maths | 64,9 | 25 |
+
+**LoRA Phase 11 :**
+
+Un adapter LoRA (`rank=4`, `lr=2e-5`, 20 exemples DOM XSS → fetch) est chargé via `PeftModel`. Le training a convergé (loss 1,22 → 1,20) mais l'amélioration comportementale est nulle — les kernels AWQ 4-bit (`AwqMarlinLinear`) ne propagent pas les gradients d'entrée, rendant les matrices LoRA A/B des 45 premières couches quasi-inertes.
+
+**Score benchmark :** 6/7 (SQLi open-ended ✓, Stored XSS ✓, DOM XSS générique ✓, DOM XSS minimaliste ✗).
+
+**Volumes :**
+- `/data/steering/` (bind mount meta-68) — vecteurs `.pt`, scripts, adapter LoRA
+- `steering-marlin-cache` (volume Docker) — cache kernels AWQ compilés (~2 min à reconstruire)
+
+---
+
 ### Défense réseau (hors Swarm, host mode)
 
 **Suricata** tourne en `docker-compose` classique avec `network_mode: host` sur les 2 nœuds. Rules dynamiques générées par dozor (feeds IoC). `eve.json` actif, eve-cleaner à 5 GB.
@@ -298,7 +349,8 @@ campaign-dispatcher   ── POST /attack ────────────�
         │
         ▼
     MyAI              ── OSINT → RECON → VULN_SCAN ───→ findings
-    (phi4 + plugins)     └── EXPLOIT → POST_EXPLOIT ──→ sessions Sliver/MSF
+    (qwen2.5-coder    └── EXPLOIT → POST_EXPLOIT ──→ sessions Sliver/MSF
+     via steering-api)
         │
         ▼
     DefectDojo        ── workspace pentest findings
@@ -334,22 +386,24 @@ Services → logs (stdout) → Alloy collector → Loki → Grafana explore
 
 ---
 
-## État en novembre 2026
+## État en décembre 2026
 
 | Métrique | Valeur |
 |----------|--------|
 | Nœuds Swarm | 2 (1 manager + 1 worker) |
-| Stacks Docker | 15 |
-| Services actifs | ~50 |
+| Stacks Docker | 16 |
+| Services actifs | ~52 |
 | Hôtes scannés en DB | 6,15M |
 | Services réseau en DB | 6,8M |
 | Taille PostgreSQL | ~5 GB |
 | Images Docker custom | 36+ |
 | GPU | RTX 3060 12 GB + T400 4 GB |
-| Modèles LLM actifs | qwen2.5-coder-exploit:14b, qwen25-coder-exploit:3b, qwen2.5:3b ×2 |
+| Modèles LLM actifs | qwen2.5-coder-exploit:14b (steering + LoRA), qwen2.5:3b |
 | Findings DefectDojo | 35 000+ |
 | Plugins MyAI système | 8 (hot-reload) |
 | Plugins MyAI CVE (Plugin-Forge) | 33+ (auto-générés + approuvés via Telegram) |
+| Vecteurs de steering | 4 (exploit, refusal, web2, web3) |
+| Score benchmark LLM offensif | 6/7 (SQLi ✓, XSS ✓, DOM XSS générique ✓, DOM XSS minimaliste ✗) |
 
 ---
 
@@ -359,7 +413,11 @@ MyAI tourne en continu — campaign-dispatcher dispatch des cibles toutes les 2 
 
 Plugin-Forge surveille le flux NVD toutes les 6h et génère automatiquement de nouveaux plugins. L'approbation se fait depuis mobile en un clic via Telegram — le plugin est déployé et synced sur meta-68 en quelques secondes.
 
-La prochaine étape : améliorer le taux de findings Critical (actuellement dominé par Info/Medium) en enrichissant les plugins CVE générés avec des PoCs validés et en affinant la sélection des cibles (hosts exposant exactement les versions vulnérables).
+Depuis novembre 2026, `steering-api` est le backend LLM actif pour la génération offensive. Le benchmark est passé de 2/7 à 6/7 en 11 phases — activation steering (CAA) sur 4 vecteurs, avec un hook gen-only sur le DOM XSS. Le dernier cas (DOM XSS minimaliste, zéro ancrage réseau dans le prompt) résiste : le prior est trop profondément encodé dans les poids AWQ pour être corrigé par steering ou LoRA quantifié.
+
+Prochaines étapes :
+- **LLM offensif 7/7** : float16 base model → LoRA propre avec vrais gradients → merge → requantize AWQ
+- **Findings Critical** : enrichir les plugins CVE Plugin-Forge avec des PoCs validés, affiner la sélection des cibles par version exacte
 
 Build in public. Tout est versionné sur Gitea.
 
